@@ -1336,6 +1336,132 @@ test('native permission control failures remain unconfirmed instead of being rec
   await runtime.stop()
 })
 
+test('native permission control records the mode reported by the SDK response', async () => {
+  const { runtime } = fakeRuntime()
+  const apply = Reflect.get(runtime, 'applyPermissionMode') as (
+    session: { query: Record<string, unknown>; permissionMode: string },
+    context: RuntimeTurnContext,
+    handlers: RuntimeHandlers,
+  ) => Promise<void>
+  const fallback = Reflect.get(runtime, 'fallbackFromBrokenAutoMode') as (
+    pending: {
+      autoModeFallbackTriggered: boolean
+      session: { query: Record<string, unknown>; permissionMode: string }
+      context: RuntimeTurnContext
+      handlers: RuntimeHandlers
+    },
+    reason: string,
+  ) => Promise<void>
+
+  // Reported mode wins over the requested mode when the CLI clamps or keeps another mode.
+  {
+    const calls: string[] = []
+    const session = {
+      query: {
+        setPermissionMode: async (mode: string) => {
+          calls.push(mode)
+          return { mode: 'default' }
+        },
+      },
+      permissionMode: 'acceptEdits',
+    }
+    await apply.call(
+      runtime,
+      session,
+      { ...context, approvalPolicy: 'on-request', sandboxMode: 'workspace-write', planMode: true },
+      handlers([]),
+    )
+    assert.deepEqual(calls, ['plan'])
+    assert.equal(session.permissionMode, 'default')
+  }
+
+  // Older CLIs that resolve without a payload fall back to the requested mode.
+  {
+    const session = {
+      query: {
+        setPermissionMode: async () => undefined,
+      },
+      permissionMode: 'default',
+    }
+    await apply.call(
+      runtime,
+      session,
+      { ...context, approvalPolicy: 'on-request', sandboxMode: 'workspace-write', planMode: true },
+      handlers([]),
+    )
+    assert.equal(session.permissionMode, 'plan')
+  }
+
+  // Auto-mode entry treats a non-auto effective mode as unavailable and keeps the reported mode.
+  {
+    const calls: string[] = []
+    const events: RuntimeEvent[] = []
+    const session = {
+      query: {
+        setPermissionMode: async (mode: string) => {
+          calls.push(mode)
+          return { mode: 'default' }
+        },
+      },
+      permissionMode: 'default',
+    }
+    await apply.call(runtime, session, { ...autoReviewContext, autoReview: true }, handlers(events))
+    assert.deepEqual(calls, ['auto'])
+    assert.equal(session.permissionMode, 'default')
+    assert.ok(
+      events.some(
+        (event) =>
+          event.type === 'auto_review_unavailable' &&
+          event.reason === 'Claude Code kept default mode instead of auto mode',
+      ),
+    )
+  }
+
+  // Auto-mode entry succeeds when the SDK confirms { mode: 'auto' }.
+  {
+    const events: RuntimeEvent[] = []
+    const session = {
+      query: {
+        setPermissionMode: async () => ({ mode: 'auto' }),
+      },
+      permissionMode: 'default',
+    }
+    await apply.call(runtime, session, { ...autoReviewContext, autoReview: true }, handlers(events))
+    assert.equal(session.permissionMode, 'auto')
+    assert.equal(events.length, 0)
+  }
+
+  // Broken auto-mode fallback also records the effective mode reported by the SDK.
+  {
+    const events: RuntimeEvent[] = []
+    const session = {
+      query: {
+        setPermissionMode: async () => ({ mode: 'default' }),
+      },
+      permissionMode: 'auto',
+    }
+    await fallback.call(
+      runtime,
+      {
+        autoModeFallbackTriggered: false,
+        session,
+        context: {
+          ...context,
+          approvalPolicy: 'on-request',
+          sandboxMode: 'workspace-write',
+          planMode: true,
+        },
+        handlers: handlers(events),
+      },
+      'classifier unreachable',
+    )
+    assert.equal(session.permissionMode, 'default')
+    assert.ok(events.some((event) => event.type === 'auto_review_unavailable'))
+  }
+
+  await runtime.stop()
+})
+
 test('native permission reconciliation failure rejects before sending the first prompt', async () => {
   const { runtime, queries } = fakeRuntime(undefined, (query) => {
     query.refuseMode = 'default'

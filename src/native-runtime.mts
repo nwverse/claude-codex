@@ -59,7 +59,11 @@ if (!process.env.ANTHROPIC_BETAS) {
 // ANTHROPIC_API_KEY). The SDK shells out to the bundled claude-code binary
 // installed via optionalDependencies.
 
-import type { Query } from '@anthropic-ai/claude-agent-sdk'
+import type {
+  PermissionMode,
+  Query,
+  SDKControlSetPermissionModeResponse,
+} from '@anthropic-ai/claude-agent-sdk'
 import { autoCompactWindowEnv } from './auto-compact.mjs'
 import { noteClaudeCommands, noteFolderCommands, type ReportedCommand } from './claude-commands.mjs'
 import { noteClaudeModels } from './claude-models.mjs'
@@ -1931,9 +1935,7 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       if (!reason) return
       await handlers.onEvent({ type: 'auto_review_unavailable', reason })
     }
-    const query = session.query as Query & {
-      setPermissionMode?: (mode: string) => Promise<void>
-    }
+    const query = session.query as PermissionModeQuery
     const mode = derivePermissionMode(context.approvalPolicy, context.sandboxMode, context.planMode)
     if (
       mode !== session.permissionMode &&
@@ -1942,11 +1944,12 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       query.setPermissionMode
     ) {
       try {
-        await sessionControl(query.setPermissionMode(mode), 'permission mode')
+        const applied = await sessionControl(query.setPermissionMode(mode), 'permission mode')
         // Do not advertise a mode until Claude has confirmed the control
-        // request. A timeout may still apply the request later, so the next
-        // turn must not assume either outcome and will reconcile it again.
-        session.permissionMode = mode
+        // request, and prefer the mode the CLI reports as now in effect.
+        // A timeout may still apply the request later, so the next turn must
+        // not assume either outcome and will reconcile it again.
+        session.permissionMode = appliedPermissionMode(applied) ?? mode
       } catch (error) {
         session.permissionMode = 'unconfirmed'
         throw error
@@ -1960,8 +1963,7 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
     session: LiveSession,
     model: string | null,
   ): Promise<string | null> {
-    const query = session.query as Query & {
-      setPermissionMode?: (mode: string) => Promise<void>
+    const query = session.query as PermissionModeQuery & {
       supportedModels?: () => Promise<unknown>
     }
     if (!query.setPermissionMode) return 'This Claude Code cannot switch permission modes'
@@ -1982,19 +1984,32 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       if (Array.isArray(models) && models.length > 0 && model && info == null)
         return `${model} does not support auto mode`
     }
+    let failed = false
     let failure: unknown = null
+    let response: SDKControlSetPermissionModeResponse | undefined
     const settled = await settlesWithin(
-      query.setPermissionMode('auto').catch((error: unknown) => {
-        failure = error
-      }),
+      query.setPermissionMode('auto').then(
+        (value) => {
+          response = value
+        },
+        (error: unknown) => {
+          failed = true
+          failure = error
+        },
+      ),
       SESSION_CONTROL_TIMEOUT_MS,
     )
-    if (failure != null)
+    if (failed)
       return `Claude Code refused auto mode: ${failure instanceof Error ? failure.message : String(failure)}`
     if (!settled) {
       // It may still take effect: the caller puts the policy's mode back.
       session.permissionMode = 'unconfirmed'
       return 'Claude Code did not confirm auto mode in time'
+    }
+    const applied = appliedPermissionMode(response)
+    if (applied && applied !== 'auto') {
+      session.permissionMode = applied
+      return `Claude Code kept ${applied} mode instead of auto mode`
     }
     session.permissionMode = 'auto'
     return null
@@ -2013,18 +2028,23 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       pending.context.sandboxMode,
       pending.context.planMode,
     )
-    const query = session.query as
-      | (Query & { setPermissionMode?: (mode: string) => Promise<void> })
-      | null
+    const query = session.query as PermissionModeQuery | null
     if (query?.setPermissionMode && targetMode !== 'auto') {
       let failed = false
+      let response: SDKControlSetPermissionModeResponse | undefined
       const settled = await settlesWithin(
-        query.setPermissionMode(targetMode).catch(() => {
-          failed = true
-        }),
+        query.setPermissionMode(targetMode).then(
+          (value) => {
+            response = value
+          },
+          () => {
+            failed = true
+          },
+        ),
         SESSION_CONTROL_TIMEOUT_MS,
       )
-      session.permissionMode = settled && !failed ? targetMode : 'unconfirmed'
+      session.permissionMode =
+        settled && !failed ? (appliedPermissionMode(response) ?? targetMode) : 'unconfirmed'
     } else if (session.permissionMode === 'auto') {
       session.permissionMode = 'unconfirmed'
     }
@@ -4477,20 +4497,39 @@ function runtimeMcpServerStatus(raw: Record<string, unknown>): RuntimeMcpServerS
   return [{ name: raw.name, status: raw.status, serverInfo }]
 }
 
+type PermissionModeQuery = Omit<Query, 'setPermissionMode'> & {
+  setPermissionMode?: (
+    mode: PermissionMode,
+  ) => Promise<SDKControlSetPermissionModeResponse | undefined>
+}
+
 // A control request whose failure the caller reports.
-async function sessionControl(request: Promise<void>, what: string): Promise<void> {
+async function sessionControl<T>(request: Promise<T>, what: string): Promise<T> {
+  let failed = false
   let failure: unknown = null
+  let result: T | undefined
   const settled = await settlesWithin(
-    request.catch((error: unknown) => {
-      failure = error
-    }),
+    request.then(
+      (value) => {
+        result = value
+      },
+      (error: unknown) => {
+        failed = true
+        failure = error
+      },
+    ),
     SESSION_CONTROL_TIMEOUT_MS,
   )
-  if (failure != null)
+  if (failed)
     throw new Error(
       `Claude Code rejected the ${what}: ${failure instanceof Error ? failure.message : String(failure)}`,
     )
   if (!settled) throw new Error(`Claude Code did not confirm the ${what} in time`)
+  return result as T
+}
+
+function appliedPermissionMode(response: unknown): string | null {
+  return stringOrNull(recordOrNull(response)?.mode)
 }
 
 // The context window of the model that ran the main loop, as the CLI reports
