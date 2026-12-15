@@ -2,6 +2,15 @@ import { mkdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { currentProcessOwner, otherProcessRunning } from './process-owner.mjs'
+import {
+  binding,
+  inputHash,
+  SUPPLY_WINDOW,
+  type SupplyInput,
+  type SupplyWait,
+  sameSupplyInput,
+  supplyReply,
+} from './supply-recovery.mjs'
 import { searchPattern } from './thread-history.mjs'
 import type {
   ClaudeCheckpoint,
@@ -232,6 +241,16 @@ export class SessionStore {
       CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns(thread_id, started_at);
       CREATE INDEX IF NOT EXISTS idx_turns_in_progress ON turns(thread_id) WHERE status = 'inProgress';
+      CREATE TABLE IF NOT EXISTS supply_recovery (
+        failed_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL, session_id TEXT NOT NULL, checkpoint TEXT NOT NULL,
+        route TEXT NOT NULL, binding TEXT NOT NULL, ended INTEGER NOT NULL,
+        input_hash TEXT NOT NULL, client_hash TEXT NOT NULL,
+        signal_id TEXT, signal_at INTEGER, resume_id TEXT UNIQUE,
+        state TEXT NOT NULL DEFAULT 'waiting'
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_wait ON supply_recovery(thread_id)
+        WHERE state IN ('waiting','reserved');
       CREATE TABLE IF NOT EXISTS thread_sections (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -1563,7 +1582,265 @@ export class SessionStore {
       .run(codexSessionId, nowSeconds(), threadId)
   }
 
+  supplyWaits(id?: string): SupplyWait[] {
+    return this.db
+      .prepare("SELECT * FROM supply_recovery WHERE state='waiting' AND (? IS NULL OR failed_id=?)")
+      .all(id ?? null, id ?? null) as SupplyWait[]
+  }
+
+  cancelSupply(threadId: string, failedId?: string, waitingOnly = false): string | undefined {
+    if (
+      !this.db
+        .prepare(
+          "SELECT 1 FROM supply_recovery WHERE thread_id=? AND state IN ('waiting','reserved')",
+        )
+        .get(threadId)
+    )
+      return
+    const row = this.db
+      .prepare(`UPDATE supply_recovery SET state='cancelled'
+        WHERE thread_id=? AND (state='waiting' OR (state='reserved' AND ?=0))
+        AND (? IS NULL OR failed_id=? OR resume_id=?) RETURNING resume_id`)
+      .get(threadId, Number(waitingOnly), failedId ?? null, failedId ?? null, failedId ?? null)
+    return row?.resume_id ?? undefined
+  }
+
+  // A retry in another tab takes precedence even after an unrelated success
+  // woke a timer. Cancel the durable reservation in the same transaction as
+  // the new input. A client ID is stable across tabs. Match text only within
+  // the same working directory, so unrelated projects can use the same words.
+  private supersedeSupply(turn: TurnRecord): void {
+    this.cancelSupply(turn.threadId)
+    const first = turn.items[0]
+    if (first?.type !== 'userMessage') return
+    const text = first.content[0]
+    this.db
+      .prepare(`UPDATE supply_recovery SET state='cancelled'
+      WHERE state IN ('waiting','reserved') AND (
+        client_hash=? OR (input_hash=? AND thread_id IN
+          (SELECT id FROM threads WHERE cwd=(SELECT cwd FROM threads WHERE id=?)))
+      )`)
+      .run(
+        first.clientId ? inputHash(first.clientId) : null,
+        text?.type === 'text' ? inputHash(text.text) : null,
+        turn.threadId,
+      )
+  }
+
+  // Called only for a structured terminal error emitted by the runtime.
+  waitForSupply(id: string, route: string, expected: SupplyInput): SupplyWait | undefined {
+    if (!this.conn.isTransaction) throw new Error('supply wait must commit with the failed turn')
+    const turn = this.getTurn(id)
+    if (turn?.status !== 'failed' || !turn.completedAt || !sameSupplyInput(turn, expected)) return
+    const thread = this.getThread(turn.threadId)
+    const input = turn.items[0]
+    // Never arm a duplicate submission, including a client retry after
+    // an operation that might already have written to the outside world.
+    if (
+      !thread ||
+      input?.type !== 'userMessage' ||
+      input.content[0]?.type !== 'text' ||
+      this.db
+        .prepare(`SELECT 1 FROM turns WHERE thread_id=? AND id<>?
+        AND json_extract(items_json,'$[0].clientId')=? LIMIT 1`)
+        .get(turn.threadId, id, input.clientId) ||
+      this.db
+        .prepare(`SELECT 1 FROM supply_recovery WHERE client_hash=? AND ended>=? LIMIT 1`)
+        .get(expected.client_hash, turn.completedAt - SUPPLY_WINDOW) ||
+      // Includes overlapping attempts which started before either failed.
+      this.db
+        .prepare(`SELECT 1 FROM turns
+        WHERE thread_id IN (SELECT id FROM threads WHERE cwd=?) AND started_at>=? AND id<>?
+        AND (json_extract(items_json,'$[0].clientId')=? OR
+             json_extract(items_json,'$[0].content[0].text')=?) LIMIT 1`)
+        .get(
+          thread.cwd,
+          turn.completedAt - SUPPLY_WINDOW,
+          id,
+          input.clientId,
+          input.content[0].text,
+        )
+    )
+      return
+    // A fresh "continue" after a previous incomplete write can have a
+    // new client ID and no tools of its own. Leave that chain for readback.
+    const previous = this.db
+      .prepare(`SELECT status FROM turns WHERE thread_id=? AND id<>?
+        ORDER BY started_at DESC,rowid DESC LIMIT 1`)
+      .get(turn.threadId, id)
+    if (previous && previous.status !== 'completed') return
+    const checkpoint = this.turnCheckpoint(id)
+    if (
+      thread.archived ||
+      !checkpoint ||
+      checkpoint.sessionId !== thread.claudeSessionId ||
+      this.lastTurnRef(thread.id)?.id !== id ||
+      this.listQueue(thread.id).length ||
+      this.db.prepare('SELECT 1 FROM thread_injected_items WHERE thread_id=?').get(thread.id) ||
+      this.getGoal(thread.id) ||
+      this.claudeResumeAt(thread.id)
+    )
+      return
+    this.db
+      .prepare(`INSERT OR IGNORE INTO supply_recovery
+        (failed_id,thread_id,session_id,checkpoint,route,binding,ended,input_hash,client_hash) VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(
+        id,
+        thread.id,
+        checkpoint.sessionId,
+        checkpoint.messageUuid,
+        route,
+        binding(thread),
+        turn.completedAt,
+        expected.input_hash,
+        expected.client_hash,
+      )
+    return this.supplyWaits(id)[0]
+  }
+
+  // A later supply failure invalidates an earlier green signal before dispatch.
+  signalSupply(route: string, signal: TurnRecord | null): SupplyWait[] {
+    if (
+      !this.db
+        .prepare(
+          "SELECT 1 FROM supply_recovery WHERE state IN ('waiting','reserved') AND route=? LIMIT 1",
+        )
+        .get(route)
+    )
+      return []
+    if (!signal) {
+      this.db
+        .prepare(
+          "UPDATE supply_recovery SET signal_id=NULL, signal_at=NULL WHERE state IN ('waiting','reserved') AND route=?",
+        )
+        .run(route)
+      return []
+    }
+    const input = supplyReply(signal)
+    if (!input) return []
+    return this.db
+      .prepare(`UPDATE supply_recovery SET signal_id=?,signal_at=?
+      WHERE state='waiting' AND route=? AND thread_id<>? AND ended<? AND ended>?
+        AND input_hash<>? AND client_hash<>? RETURNING *`)
+      .all(
+        signal.id,
+        signal.completedAt,
+        route,
+        signal.threadId,
+        signal.startedAt,
+        nowSeconds() - SUPPLY_WINDOW,
+        input.input_hash,
+        input.client_hash,
+      ) as SupplyWait[]
+  }
+
+  // Reserve atomically with the child. Until the SDK actually consumes
+  // the continuation, an interrupt, queued input or newer outage wins.
+  private verifySupply(turn: TurnRecord, wait: SupplyWait, sending: boolean): void {
+    const thread = this.getThread(turn.threadId)
+    const prior = this.getTurn(wait.failed_id)
+    const signal = wait.signal_id ? this.getTurn(wait.signal_id) : null
+    const signalInput = signal && supplyReply(signal)
+    const source = signal ? this.getThread(signal.threadId) : null
+    const point = this.turnCheckpoint(wait.failed_id)
+    const now = nowSeconds()
+    if (
+      !thread ||
+      thread.archived ||
+      thread.status.type !== (sending ? 'active' : 'idle') ||
+      this.lastTurnRef(thread.id)?.id !== (sending ? turn.id : wait.failed_id) ||
+      thread.runtimeBackend !== 'claude' ||
+      binding(thread) !== wait.binding ||
+      wait.thread_id !== thread.id ||
+      thread.claudeSessionId !== wait.session_id ||
+      prior?.id !== wait.failed_id ||
+      prior.status !== 'failed' ||
+      prior.threadId !== thread.id ||
+      prior.completedAt !== wait.ended ||
+      !sameSupplyInput(prior, wait) ||
+      point?.sessionId !== wait.session_id ||
+      point.messageUuid !== wait.checkpoint ||
+      this.listQueue(thread.id).length ||
+      this.claudeResumeAt(thread.id) ||
+      this.getGoal(thread.id) ||
+      !wait.signal_id ||
+      !wait.signal_at ||
+      wait.signal_at <= wait.ended ||
+      wait.signal_at > now ||
+      now - wait.ended < 30 ||
+      now - wait.ended >= SUPPLY_WINDOW ||
+      now - wait.signal_at > 120 ||
+      turn.rootTurnId !== wait.failed_id ||
+      !source ||
+      source.runtimeBackend !== 'claude' ||
+      source.model !== thread.model ||
+      source.modelProvider !== thread.modelProvider ||
+      source.modelProfileFingerprint !== thread.modelProfileFingerprint ||
+      !signal ||
+      signal.threadId === thread.id ||
+      signal.completedAt !== wait.signal_at ||
+      !signal.startedAt ||
+      signal.startedAt <= wait.ended ||
+      !signalInput ||
+      signalInput.input_hash === wait.input_hash ||
+      signalInput.client_hash === wait.client_hash ||
+      this.db
+        .prepare('SELECT 1 FROM threads WHERE id<>? AND claude_session_id=? LIMIT 1')
+        .get(thread.id, wait.session_id)
+    )
+      throw new Error('supply continuation no longer eligible')
+  }
+
+  private takeSupply(turn: TurnRecord, wait: SupplyWait): void {
+    this.verifySupply(turn, wait, false)
+    const change = this.db
+      .prepare(`UPDATE supply_recovery SET state='reserved',resume_id=?
+      WHERE state='waiting' AND failed_id=? AND signal_id=? AND signal_at=? AND binding=?`)
+      .run(turn.id, wait.failed_id, wait.signal_id, wait.signal_at, wait.binding)
+    if (change.changes !== 1) throw new Error('supply continuation was already taken or cancelled')
+  }
+
+  // A launch can wait behind another CLI. Check again before touching the
+  // old process, before starting the new one, and atomically at send time.
+  checkSupplyReservation(turnId: string, wait: SupplyWait): void {
+    const turn = this.getTurn(turnId)
+    if (turn?.status !== 'inProgress' || turn.items.length || this.turnCheckpoint(turnId))
+      throw new Error('supply continuation already advanced')
+    if (
+      !this.db
+        .prepare(`SELECT 1 FROM supply_recovery WHERE state='reserved'
+      AND failed_id=? AND resume_id=? AND signal_id=? AND signal_at=?`)
+        .get(wait.failed_id, turnId, wait.signal_id, wait.signal_at)
+    )
+      throw new Error('supply reservation lost')
+    this.verifySupply(turn, wait, true)
+  }
+
+  // Never replay a reservation after a crash. A committed claim is the
+  // last local action before the native prompt crosses the send boundary.
+  confirmSupply(turnId: string, wait: SupplyWait): void {
+    this.transaction(() => {
+      this.checkSupplyReservation(turnId, wait)
+      const change = this.db
+        .prepare(`UPDATE supply_recovery SET state='claimed'
+          WHERE state='reserved' AND failed_id=? AND resume_id=? AND signal_id=? AND signal_at=?
+            AND input_hash=? AND client_hash=? AND binding=? AND route=?`)
+        .run(
+          wait.failed_id,
+          turnId,
+          wait.signal_id,
+          wait.signal_at,
+          wait.input_hash,
+          wait.client_hash,
+          wait.binding,
+          wait.route,
+        )
+      if (change.changes !== 1) throw new Error('supply reservation lost')
+    })
+  }
+
   setArchived(threadId: string, archived: boolean): void {
+    if (archived) this.cancelSupply(threadId)
     this.db
       .prepare('UPDATE threads SET archived = ?, updated_at = ? WHERE id = ?')
       .run(archived ? 1 : 0, nowSeconds(), threadId)
@@ -1577,6 +1854,7 @@ export class SessionStore {
   claimTurn(
     turn: TurnRecord,
     onClaim?: () => void,
+    supply?: SupplyWait,
   ): { claimed: true } | { claimed: false; activeTurn: TurnRecord; ownedBySelf: boolean } {
     // ps can take seconds, so read liveness before taking the write lock. An
     // owner can only go from alive to dead meanwhile, so a stale answer at
@@ -1635,6 +1913,8 @@ export class SessionStore {
         (inProgress.all(threadId) as StaleTurnRow[]).some((row) => !ownerAlive(row))
       const completedAt = nowSeconds()
       for (const row of activeRows) this.interruptStaleTurn(row, message, isDead, completedAt)
+      if (supply) this.takeSupply(turn, supply)
+      else this.supersedeSupply(turn)
       this.upsertTurn(turn)
       onClaim?.()
       return { claimed: true as const }
@@ -2607,6 +2887,7 @@ export class SessionStore {
   }
 
   saveQueue(threadId: string, items: QueuedSubmission[]): void {
+    if (items.length) this.cancelSupply(threadId)
     if (items.length === 0) {
       this.db.prepare('DELETE FROM thread_queues WHERE thread_id = ?').run(threadId)
       return
@@ -2647,6 +2928,7 @@ export class SessionStore {
   addInjectedItems(threadId: string, items: readonly unknown[]): void {
     if (items.length === 0) return
     this.transaction(() => {
+      this.cancelSupply(threadId)
       const row = this.db
         .prepare('SELECT items_json FROM thread_injected_items WHERE thread_id = ?')
         .get(threadId) as { items_json: string } | undefined

@@ -530,6 +530,13 @@ export interface RuntimeTurnContext {
   // Workspace in which the persisted Claude session was last written.
   claudeSessionCwd?: string | null
   forkSession: boolean
+  // A supply continuation must find the untouched original transcript.
+  supplyCheckpoint?: {
+    message: string
+    inputHash: string
+    beforeLaunch: () => void
+    beforeSend: () => void
+  }
   // Resume claudeSessionId only up to this transcript entry, in a forked
   // session (thread rewind or fork). Backends that cannot truncate ignore it.
   resumeSessionAt?: string | null
