@@ -26,6 +26,7 @@ import {
   relocateClaudeTranscript,
   transcriptStat,
 } from './claude-session-relocation.mjs'
+import { checkSupplyHead } from './supply-recovery.mjs'
 
 // Extended cache TTL for 1-hour prompt caching
 if (!process.env.ANTHROPIC_BETAS) {
@@ -456,8 +457,50 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
     this.listener = listener
   }
 
+  private verifySupplyHead(context: RuntimeTurnContext): void {
+    if (context.supplyCheckpoint) {
+      const { claudeSessionId: sessionId, cwd, model } = context
+      if (!sessionId || !model || context.claudeSessionCwd !== realpathSync(cwd))
+        throw new Error('missing or moved original supply session')
+      const root = this.sessionTranscript({
+        sessionId,
+        cwd,
+        model,
+        modelProfileFingerprint: context.modelProfileFingerprint ?? null,
+      })?.configDir
+      if (!root) throw new Error('supply transcript unavailable')
+      checkSupplyHead(root, cwd, sessionId, context.supplyCheckpoint)
+    }
+  }
+
   async runTurn(context: RuntimeTurnContext, handlers: RuntimeHandlers): Promise<void> {
     const sdk = await this.loadSdk()
+    if (context.supplyCheckpoint) {
+      this.verifySupplyHead(context)
+      const prior = this.sessions.get(context.threadId)
+      if (prior && !prior.closed) {
+        if (this.hasLiveWork(prior) || this.holdsCronJobs(prior) || prior.autonomousRequested)
+          throw new Error('native session has pending work')
+        this.closeSession(prior)
+      }
+      // A one-turn text continuation cannot inherit a tool-enabled live
+      // process, or make the next manual turn inherit restricted tools.
+      return this.openSession(
+        sdk,
+        {
+          ...context,
+          mcpServers: null,
+          agents: null,
+          dynamicTools: [],
+          allowedTools: [],
+          inheritedAllowedTools: [],
+          goalTools: null,
+          sessionChanges: null,
+          leaderTools: null,
+        },
+        handlers,
+      )
+    }
     if (context.continuation) {
       // A continuation consumes output Claude already produced. It is receive-only
       // and must not be turned into a new prompt merely because its policy fields
@@ -980,13 +1023,16 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
     const profileRoot = modelProcess
       ? defaultWorkflowTranscriptRoots(modelProcess.env, context.cwd)[0]
       : undefined
-    const resume = sdkResumeSessionId(
-      context.claudeSessionId,
-      context.cwd,
-      profileRoot,
-      context.model,
-      context.claudeSessionCwd,
-    )
+    // An automatic continuation may never relocate, mirror or recreate a session.
+    const resume = context.supplyCheckpoint
+      ? context.claudeSessionId
+      : sdkResumeSessionId(
+          context.claudeSessionId,
+          context.cwd,
+          profileRoot,
+          context.model,
+          context.claudeSessionCwd,
+        )
     if (resume) opts.resume = resume
     if (resume && context.forkSession) opts.forkSession = true
     // A rewound thread continues from one of its own checkpoints. Forking
@@ -1147,6 +1193,13 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
     if (!modelProcess && process.env.CLAUDE_CODEX_CLI)
       opts.pathToClaudeCodeExecutable = process.env.CLAUDE_CODEX_CLI
 
+    if (context.supplyCheckpoint) {
+      opts.tools = []
+      opts.allowedTools = []
+      opts.mcpServers = {}
+      opts.strictMcpConfig = true
+      opts.canUseTool = async () => ({ behavior: 'deny', message: 'Text-only recovery' })
+    }
     void sdk // keep parameter referenced for future SDK-version-gated options
     return opts
   }
@@ -1510,7 +1563,8 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       // the whole session so mid-turn steer() calls, control round trips and
       // later turns still reach the CLI.
       const input = new TurnInput()
-      const reusable = this.isReusable(context) && this.listener != null
+      const reusable =
+        !context.supplyCheckpoint && this.isReusable(context) && this.listener != null
       const opened: LiveSession = {
         threadId: context.threadId,
         query: null,
@@ -1568,7 +1622,7 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       // hears why not, before Claude reads the prompt. The session launches
       // in the policy's mode and switches once it knows its models.
       // App rule: auto-review
-      const settlesMode = autoModeFor(context) !== 'skip'
+      const settlesMode = context.supplyCheckpoint != null || autoModeFor(context) !== 'skip'
       if (!settlesMode) this.send(opened, this.buildPromptMessage(context))
       const pending = this.createPendingTurn(opened, context, handlers, false, resolve, reject)
       opened.current = pending
@@ -1592,7 +1646,14 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
           // Never send the user's prompt until the permission control has been
           // confirmed. In particular, a rejected/timeout control must not let
           // the prompt run under an unknown mode.
-          if (!opened.closed) this.send(opened, this.buildPromptMessage(context))
+          if (!opened.closed) {
+            const message = this.buildPromptMessage(context)
+            if (context.supplyCheckpoint) {
+              this.verifySupplyHead(context)
+              context.supplyCheckpoint.beforeSend()
+            }
+            this.send(opened, message)
+          }
           opened.firstPrompt = null
         }).catch(async (error: unknown) => {
           const failure = error instanceof Error ? error : new Error(String(error))

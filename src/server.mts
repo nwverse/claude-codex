@@ -1,5 +1,5 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -245,6 +245,18 @@ import {
   taskEndReason,
   withSubagentFailures,
 } from './subagent-presentation.mjs'
+import {
+  checkSupplyHead,
+  exhaustedSupply,
+  SUPPLY_CLAIM,
+  SUPPLY_PROMPT,
+  type SupplyInput,
+  SupplyRecovery,
+  type SupplyWait,
+  safeSupplyEvent,
+  supplyInput,
+  supplyRoute,
+} from './supply-recovery.mjs'
 import {
   findOccurrences,
   forkTurns,
@@ -922,6 +934,8 @@ export class CodexClaudeAppServer {
   >()
   private readonly stopCommandsListener: () => void
   private readonly store: SessionStore
+  private readonly supply: SupplyRecovery
+  private readonly supplyFailures = new WeakMap<Error, SupplyInput & { route: string }>()
   private readonly runtime: ClaudeRuntime
   // Notices that the computer slept, for the turn watchdog and failed turns.
   private readonly sleepMonitor: SleepMonitor
@@ -981,6 +995,35 @@ export class CodexClaudeAppServer {
     // App rule: skills-popup
     this.stopCommandsListener = onClaudeCommandsChanged(() => {
       this.notifyAll({ method: 'skills/changed', params: {} })
+    })
+    this.supply = new SupplyRecovery(store, async (row) => {
+      const threadId = row.thread_id
+      if (
+        this.stopped ||
+        this.runsWork(threadId) ||
+        this.isBeingArchived(threadId) ||
+        this.isBeingDeleted(threadId)
+      )
+        throw new Error('thread is busy')
+      const thread = this.store.getThread(threadId)
+      if (!thread) throw new Error('original thread is gone')
+      if (this.runtime.sessionTranscript) {
+        const native = this.claudeSessionOf(thread)
+        if (
+          !native?.configDir ||
+          native.id !== row.session_id ||
+          native.cwd !== realpathSync(thread.cwd)
+        )
+          throw new Error('original transcript unavailable')
+        checkSupplyHead(native.configDir, thread.cwd, native.id, this.originalSupplyInput(row))
+      }
+      await this.turnStart(this.peerForThread(threadId), {
+        threadId,
+        input: [],
+        rootTurnId: row.failed_id,
+        _hiddenPrompt: SUPPLY_PROMPT,
+        [SUPPLY_CLAIM]: row,
+      })
     })
     this.runtime.setBackgroundListener?.({
       onTaskEvent: (threadId, event) => this.handleTaskEvent(threadId, event),
@@ -1052,6 +1095,7 @@ export class CodexClaudeAppServer {
     // it fired, it would keep hasActiveTurns() true.
     for (const timer of this.followUpRetries.values()) clearTimeout(timer)
     this.followUpRetries.clear()
+    this.supply.stop()
     const nativeStopped = this.codexBridge?.stop()
     // command/exec and process/spawn run in process groups of their own, out
     // of reach of a signal to the adapter's group (launchd job stop, Ctrl-C),
@@ -3391,6 +3435,7 @@ export class CodexClaudeAppServer {
       input: queuedInput(params.input),
       clientUserMessageId: nullIfEmpty(stringOr(params.clientUserMessageId, '')),
     }
+    this.cancelPendingSupply(peer, threadId)
     this.mutateQueue(threadId, (items) => [...items, submission])
     if (!this.activeTurnByThread.has(threadId) && !this.queueHeld(threadId))
       setImmediate(() => this.followUp(threadId))
@@ -4911,8 +4956,13 @@ export class CodexClaudeAppServer {
     if (!collected.trim()) throw new Error('compaction returned no content')
   }
 
+  private originalSupplyInput(wait: SupplyWait) {
+    return { message: wait.checkpoint, inputHash: wait.input_hash }
+  }
+
   private async turnStart(peer: RpcPeer, params: Record<string, unknown>): Promise<unknown> {
     const threadId = stringOr(params.threadId, '')
+    if (!(SUPPLY_CLAIM in params)) this.cancelPendingSupply(peer, threadId)
     while (this.startingTurnByThread.has(threadId)) {
       await this.startingTurnByThread.get(threadId)
     }
@@ -5035,6 +5085,7 @@ export class CodexClaudeAppServer {
     }
     // A structured summary or title turn runs its model, mapped to the
     // summary model, for that turn alone; it never rebinds the thread's.
+    const recovery = (params as { [SUPPLY_CLAIM]?: SupplyWait })[SUPPLY_CLAIM]
     const initialThread = structuredClone(thread)
     const summaryTurn = params.outputSchema != null
     if (thread.ephemeral) this.markHelperTurn(threadId, summaryTurn)
@@ -5129,28 +5180,32 @@ export class CodexClaudeAppServer {
       // refused terminal write pending; settle it so it is not taken for an
       // owner in another process.
       this.flushPendingTurnEnds(threadId)
-      const claim = this.store.claimTurn(turn, () => {
-        // Another process could have finished a turn or changed its model
-        // after we read this row. Never overwrite its session id or settings
-        // with that earlier snapshot.
-        const latest = this.store.getThread(threadId)
-        if (!latest) throw unknownThread(threadId)
-        if (!isDeepStrictEqual(latest, initialThread))
-          throw invalidRequest('the thread changed while starting the turn; retry the request')
-        this.store.upsertThread(thread)
-        if (queued) {
-          const items = this.store.listQueue(threadId)
-          const stored = items.find((entry) => entry.id === queued.id)
-          if (!stored) throw new QueuedSubmissionGone(queued.id)
-          // An edit since the dispatch read it must not run the old input.
-          if (!isDeepStrictEqual(stored, queued)) throw new QueuedSubmissionChanged(stored)
-          // The turn and its dequeue commit or roll back together in claimTurn.
-          this.store.saveQueue(
-            threadId,
-            items.filter((entry) => entry.id !== queued.id),
-          )
-        }
-      })
+      const claim = this.store.claimTurn(
+        turn,
+        () => {
+          // Another process could have finished a turn or changed its model
+          // after we read this row. Never overwrite its session id or settings
+          // with that earlier snapshot.
+          const latest = this.store.getThread(threadId)
+          if (!latest) throw unknownThread(threadId)
+          if (!isDeepStrictEqual(latest, initialThread))
+            throw invalidRequest('the thread changed while starting the turn; retry the request')
+          this.store.upsertThread(thread)
+          if (queued) {
+            const items = this.store.listQueue(threadId)
+            const stored = items.find((entry) => entry.id === queued.id)
+            if (!stored) throw new QueuedSubmissionGone(queued.id)
+            // An edit since the dispatch read it must not run the old input.
+            if (!isDeepStrictEqual(stored, queued)) throw new QueuedSubmissionChanged(stored)
+            // The turn and its dequeue commit or roll back together in claimTurn.
+            this.store.saveQueue(
+              threadId,
+              items.filter((entry) => entry.id !== queued.id),
+            )
+          }
+        },
+        recovery,
+      )
       if (claim.claimed) break
       const ownedHere = this.activeTurnByThread.get(threadId) === claim.activeTurn.id
       if (ownedHere && resumed) return { turn: this.toLifecycleTurn(claim.activeTurn) }
@@ -5197,8 +5252,8 @@ export class CodexClaudeAppServer {
       sandboxMode: thread.sandboxMode,
       planMode,
     })
-    if (hiddenPrompt) this.goalTurns.add(turnId)
-    else if (params.outputSchema == null) {
+    if (hiddenPrompt && !recovery) this.goalTurns.add(turnId)
+    else if (!hiddenPrompt && params.outputSchema == null) {
       this.goalIdleStreaks.delete(threadId)
       // The user's own turn releases a held queue.
       if (this.queueHolds.has(threadId)) this.queueHolds.set(threadId, false)
@@ -6161,11 +6216,64 @@ export class CodexClaudeAppServer {
     // there again: an ephemeral fork from its parent's session, at the same
     // point; any other helper thread from no session.
     const keepsSession = context.persistSession !== false
+    const recovery = (params as { [SUPPLY_CLAIM]?: SupplyWait })[SUPPLY_CLAIM]
+    let route = supplyRoute(context)
+    if (
+      recovery &&
+      (route !== recovery.route ||
+        context.claudeSessionId !== recovery.session_id ||
+        context.forkSession ||
+        context.resumeSessionAt)
+    )
+      throw new Error('original supply context changed')
+    let clean =
+      !thread.ephemeral &&
+      !thread.forkedFromId &&
+      !thread.archived &&
+      thread.runtimeBackend === 'claude' &&
+      ((thread.threadSource == null && thread.source === 'appServer') ||
+        thread.threadSource === 'user') &&
+      !turn.rootTurnId &&
+      !params._continuation &&
+      !params._queuedSubmission &&
+      !params._hiddenPrompt &&
+      !params._emitUserMessage &&
+      !params.parentTurnId &&
+      !params.toolOutput &&
+      !params.outputSchema &&
+      !params.planMode &&
+      !params.developerInstructions &&
+      !params.baseInstructions &&
+      (params.turnOrigin == null || params.turnOrigin === 'human') &&
+      (params.origin == null || params.origin === 'human') &&
+      !context.forkSession &&
+      !context.resumeSessionAt
+    const input = supplyInput(turn)
+    if (recovery)
+      context.supplyCheckpoint = {
+        ...this.originalSupplyInput(recovery),
+        beforeSend: () => {
+          if (
+            !turnIsActive() ||
+            this.pendingAutonomousTurns.has(thread.id) ||
+            this.startingTurnByThread.has(thread.id) ||
+            this.isBeingDeleted(thread.id) ||
+            this.isBeingArchived(thread.id)
+          )
+            throw new Error('supply turn displaced')
+          this.store.confirmSupply(turn.id, recovery)
+        },
+      }
+    let errorStub = false
+    let successfulReply = false
     const runtimeTurn = this.runtime.runTurn(
       context,
       // What Claude streams, and the approvals and answers it waits on.
       {
         onEvent: async (event) => {
+          if (event.type === 'model_rerouted') route = null
+          if (!safeSupplyEvent(event)) clean = false
+          if (event.type === 'text_delta' && event.failedRequest) errorStub = true
           // Interrupts, watchdog expiry, and a peer reconnect can leave a few
           // SDK messages queued after the server has terminalized the turn.
           // They are stale and must never resurrect a child or an inProgress
@@ -7214,8 +7322,19 @@ export class CodexClaudeAppServer {
             }
             if (!event.success) {
               pendingFailedRequestNotice = null
-              throw turnFailure(event.result ?? 'Claude turn failed', event.failure)
+              const failure = turnFailure(event.result ?? 'Claude turn failed', event.failure)
+              if (route && exhaustedSupply(event)) {
+                try {
+                  this.store.signalSupply(route, null)
+                  if (clean && errorStub && input)
+                    this.supplyFailures.set(failure, { route, ...input })
+                } catch {
+                  debugLog('supply.signal_unavailable', { turnId: turn.id })
+                }
+              }
+              throw failure
             }
+            successfulReply = true
             flushPendingFailedRequestNotice()
           }
           if (event.type === 'error') {
@@ -7223,6 +7342,7 @@ export class CodexClaudeAppServer {
           }
         },
         onPermissionRequest: async (event, signal) => {
+          clean = false
           if (!turnIsActive()) return endedTurnDecision(event.toolName)
           completeMessage()
           // The request can overtake the finished call; the approval must
@@ -7293,6 +7413,7 @@ export class CodexClaudeAppServer {
           return decision
         },
         onUserInputRequest: async (event, signal) => {
+          clean = false
           if (!turnIsActive()) return { answers: {} }
           completeMessage()
           // Render AskUserQuestion as Codex's native dynamicToolCall item +
@@ -7348,6 +7469,7 @@ export class CodexClaudeAppServer {
           return answers
         },
         onElicitationRequest: async (request, signal) => {
+          clean = false
           if (!turnIsActive()) return { action: 'cancel' }
           completeMessage()
           return watchdog.whilePaused(
@@ -7357,6 +7479,7 @@ export class CodexClaudeAppServer {
         // Claude called one of the client's dynamic tools: a dynamicToolCall
         // item around the item/tool/call request, as Codex records it.
         onDynamicToolCall: async (request, signal) => {
+          clean = false
           if (!turnIsActive()) return dynamicToolFailure(DYNAMIC_TOOL_CANCELLED)
           completeMessage()
           const item: ThreadItem = {
@@ -7551,6 +7674,30 @@ export class CodexClaudeAppServer {
     completeMessage('final_answer')
     this.exitReviewMode(peer, thread.id, turn.id)
     const completed: TurnRecord = this.store.completeTurn(turn.id, 'completed') ?? turn
+    if (
+      route &&
+      successfulReply &&
+      !recovery &&
+      !params._continuation &&
+      !params._hiddenPrompt &&
+      !thread.ephemeral &&
+      !thread.forkedFromId &&
+      thread.threadSource !== 'subagent' &&
+      completed.status === 'completed' &&
+      completed.items.some(
+        (i) =>
+          i.type === 'agentMessage' &&
+          i.phase === 'final_answer' &&
+          i.text.trim() &&
+          !/^api error:/i.test(i.text.trim()),
+      )
+    ) {
+      try {
+        for (const row of this.store.signalSupply(route, completed)) this.supply.arm(row)
+      } catch {
+        debugLog('supply.signal_unavailable', { turnId: turn.id })
+      }
+    }
     recordRunEvent('turn.completed', {
       threadId: thread.id,
       turnId: turn.id,
@@ -9337,6 +9484,15 @@ export class CodexClaudeAppServer {
     }
   }
 
+  // A user action racing a reserved wake takes the thread back before the
+  // SDK prompt. Once sent, the normal interrupt/steer rules own the turn.
+  private cancelPendingSupply(peer: RpcPeer, threadId: string, target?: string): boolean {
+    const reserved = this.store.cancelSupply(threadId, target)
+    if (!reserved || this.activeTurnByThread.get(threadId) !== reserved) return false
+    this.settleInterruptedTurn(peer, threadId, reserved)
+    return true
+  }
+
   private async turnInterrupt(peer: RpcPeer, params: Record<string, unknown>): Promise<unknown> {
     const threadId = stringOr(params.threadId, '')
     const requestedTurnId = stringOr(params.turnId, '')
@@ -9352,6 +9508,7 @@ export class CodexClaudeAppServer {
       this.settleInterruptedTurn(peer, threadId, shellTurnId)
       return {}
     }
+    if (this.cancelPendingSupply(peer, threadId, requestedTurnId || undefined)) return {}
     // A background child has no runtime turn of its own; stop its task.
     const background = this.backgroundSubagents.get(threadId)
     if (background?.running) {
@@ -9459,6 +9616,8 @@ export class CodexClaudeAppServer {
     // App rule: quiet-turn-heartbeat
     const prompt = stripQuietTurnHeartbeat(skillLinksToCommand(textPrompt || textFromInput(input)))
     if (!prompt.trim() && images.length === 0) throw new Error('steer input must not be empty')
+    if (this.cancelPendingSupply(peer, threadId, activeTurnId))
+      throw new Error('no active turn to steer')
     if (peer !== DETACHED_PEER) this.subscribe(threadId, peer)
     const item = turnInputItem(params, input)
     // The message joins the turn once Claude takes it in (between tool
@@ -11786,7 +11945,7 @@ export class CodexClaudeAppServer {
   private failTurn(peer: RpcPeer, threadId: string, turn: TurnRecord, error: Error): boolean {
     this.exitReviewMode(peer, threadId, turn.id)
     const turnError = this.explainTurnError(turn, turnErrorOf(error))
-    const completed = this.endTurn(turn, 'failed', turnError)
+    const completed = this.endTurn(turn, 'failed', turnError, this.supplyFailures.get(error))
     if (!completed) {
       // Its end was recorded, but whatever ended it never let go of the
       // thread.
@@ -11834,9 +11993,24 @@ export class CodexClaudeAppServer {
   // or went with its deleted thread, and the terminal record built in memory
   // when the store refused the write; that write is then retried in the
   // background.
-  private endTurn(turn: TurnRecord, status: TurnStatus, error: unknown | null): TurnRecord | null {
+  private endTurn(
+    turn: TurnRecord,
+    status: TurnStatus,
+    error: unknown | null,
+    supply?: SupplyInput & { route: string },
+  ): TurnRecord | null {
     this.stopUserShells(turn.id, 'command stopped because its turn ended')
     try {
+      if (supply) {
+        const result = this.store.transaction(() => {
+          if (this.store.turnStatus(turn.id) !== 'inProgress') return null
+          const completed = this.store.completeTurn(turn.id, status, error)
+          const wait = this.store.waitForSupply(turn.id, supply.route, supply)
+          return { completed, wait }
+        })
+        if (result?.wait) this.supply.arm(result.wait)
+        return result?.completed ?? null
+      }
       if (this.store.getTurn(turn.id)?.status !== 'inProgress') return null
       return this.store.completeTurn(turn.id, status, error)
     } catch (storeError) {
