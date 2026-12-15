@@ -9,6 +9,7 @@ import {
   type SupplyInput,
   type SupplyWait,
   sameSupplyInput,
+  supplyReply,
 } from './supply-recovery.mjs'
 import { searchPattern } from './thread-history.mjs'
 import type {
@@ -1604,6 +1605,28 @@ export class SessionStore {
     return row?.resume_id ?? undefined
   }
 
+  // A retry in another tab takes precedence even after an unrelated success
+  // woke a timer. Cancel the durable reservation in the same transaction as
+  // the new input. A client ID is stable across tabs. Match text only within
+  // the same working directory, so unrelated projects can use the same words.
+  private supersedeSupply(turn: TurnRecord): void {
+    this.cancelSupply(turn.threadId)
+    const first = turn.items[0]
+    if (first?.type !== 'userMessage') return
+    const text = first.content[0]
+    this.db
+      .prepare(`UPDATE supply_recovery SET state='cancelled'
+      WHERE state IN ('waiting','reserved') AND (
+        client_hash=? OR (input_hash=? AND thread_id IN
+          (SELECT id FROM threads WHERE cwd=(SELECT cwd FROM threads WHERE id=?)))
+      )`)
+      .run(
+        first.clientId ? inputHash(first.clientId) : null,
+        text?.type === 'text' ? inputHash(text.text) : null,
+        turn.threadId,
+      )
+  }
+
   // Called only for a structured terminal error emitted by the runtime.
   waitForSupply(id: string, route: string, expected: SupplyInput): SupplyWait | undefined {
     if (!this.conn.isTransaction) throw new Error('supply wait must commit with the failed turn')
@@ -1614,17 +1637,27 @@ export class SessionStore {
     // Never arm a duplicate submission, including a client retry after
     // an operation that might already have written to the outside world.
     if (
+      !thread ||
       input?.type !== 'userMessage' ||
       input.content[0]?.type !== 'text' ||
       this.db
+        .prepare(`SELECT 1 FROM turns WHERE thread_id=? AND id<>?
+        AND json_extract(items_json,'$[0].clientId')=? LIMIT 1`)
+        .get(turn.threadId, id, input.clientId) ||
+      this.db
+        .prepare(`SELECT 1 FROM supply_recovery WHERE client_hash=? AND ended>=? LIMIT 1`)
+        .get(expected.client_hash, turn.completedAt - SUPPLY_WINDOW) ||
+      // Includes overlapping attempts which started before either failed.
+      this.db
         .prepare(`SELECT 1 FROM turns
-          WHERE thread_id=? AND id<>? AND (json_extract(items_json,'$[0].clientId')=? OR
-          (started_at>=? AND json_extract(items_json,'$[0].content[0].text')=?)) LIMIT 1`)
+        WHERE thread_id IN (SELECT id FROM threads WHERE cwd=?) AND started_at>=? AND id<>?
+        AND (json_extract(items_json,'$[0].clientId')=? OR
+             json_extract(items_json,'$[0].content[0].text')=?) LIMIT 1`)
         .get(
-          turn.threadId,
+          thread.cwd,
+          turn.completedAt - SUPPLY_WINDOW,
           id,
           input.clientId,
-          turn.completedAt - SUPPLY_WINDOW,
           input.content[0].text,
         )
     )
@@ -1638,12 +1671,12 @@ export class SessionStore {
     if (previous && previous.status !== 'completed') return
     const checkpoint = this.turnCheckpoint(id)
     if (
-      !thread ||
       thread.archived ||
       !checkpoint ||
       checkpoint.sessionId !== thread.claudeSessionId ||
       this.lastTurnRef(thread.id)?.id !== id ||
       this.listQueue(thread.id).length ||
+      this.db.prepare('SELECT 1 FROM thread_injected_items WHERE thread_id=?').get(thread.id) ||
       this.getGoal(thread.id) ||
       this.claudeResumeAt(thread.id)
     )
@@ -1683,9 +1716,8 @@ export class SessionStore {
         .run(route)
       return []
     }
-    const input = signal.items[0]
-    if (input?.type !== 'userMessage' || input.content[0]?.type !== 'text' || signal.rootTurnId)
-      return []
+    const input = supplyReply(signal)
+    if (!input) return []
     return this.db
       .prepare(`UPDATE supply_recovery SET signal_id=?,signal_at=?
       WHERE state='waiting' AND route=? AND thread_id<>? AND ended<? AND ended>?
@@ -1697,8 +1729,8 @@ export class SessionStore {
         signal.threadId,
         signal.startedAt,
         nowSeconds() - SUPPLY_WINDOW,
-        inputHash(input.content[0].text),
-        inputHash(input.clientId ?? ''),
+        input.input_hash,
+        input.client_hash,
       ) as SupplyWait[]
   }
 
@@ -1708,7 +1740,7 @@ export class SessionStore {
     const thread = this.getThread(turn.threadId)
     const prior = this.getTurn(wait.failed_id)
     const signal = wait.signal_id ? this.getTurn(wait.signal_id) : null
-    const signalInput = signal?.items[0]
+    const signalInput = signal && supplyReply(signal)
     const source = signal ? this.getThread(signal.threadId) : null
     const point = this.turnCheckpoint(wait.failed_id)
     const now = nowSeconds()
@@ -1744,25 +1776,14 @@ export class SessionStore {
       source.model !== thread.model ||
       source.modelProvider !== thread.modelProvider ||
       source.modelProfileFingerprint !== thread.modelProfileFingerprint ||
-      signal?.status !== 'completed' ||
-      signal.error != null ||
-      signal.rootTurnId != null ||
+      !signal ||
       signal.threadId === thread.id ||
       signal.completedAt !== wait.signal_at ||
       !signal.startedAt ||
       signal.startedAt <= wait.ended ||
       !signalInput ||
-      signalInput.type !== 'userMessage' ||
-      signalInput.content[0]?.type !== 'text' ||
-      inputHash(signalInput.content[0].text) === wait.input_hash ||
-      inputHash(signalInput.clientId ?? '') === wait.client_hash ||
-      !signal.items.some(
-        (i) =>
-          i.type === 'agentMessage' &&
-          i.phase === 'final_answer' &&
-          i.text.trim() &&
-          !/^api error:/i.test(i.text.trim()),
-      ) ||
+      signalInput.input_hash === wait.input_hash ||
+      signalInput.client_hash === wait.client_hash ||
       this.db
         .prepare('SELECT 1 FROM threads WHERE id<>? AND claude_session_id=? LIMIT 1')
         .get(thread.id, wait.session_id)
@@ -1779,14 +1800,27 @@ export class SessionStore {
     if (change.changes !== 1) throw new Error('supply continuation was already taken or cancelled')
   }
 
+  // A launch can wait behind another CLI. Check again before touching the
+  // old process, before starting the new one, and atomically at send time.
+  checkSupplyReservation(turnId: string, wait: SupplyWait): void {
+    const turn = this.getTurn(turnId)
+    if (turn?.status !== 'inProgress' || turn.items.length || this.turnCheckpoint(turnId))
+      throw new Error('supply continuation already advanced')
+    if (
+      !this.db
+        .prepare(`SELECT 1 FROM supply_recovery WHERE state='reserved'
+      AND failed_id=? AND resume_id=? AND signal_id=? AND signal_at=?`)
+        .get(wait.failed_id, turnId, wait.signal_id, wait.signal_at)
+    )
+      throw new Error('supply reservation lost')
+    this.verifySupply(turn, wait, true)
+  }
+
   // Never replay a reservation after a crash. A committed claim is the
   // last local action before the native prompt crosses the send boundary.
   confirmSupply(turnId: string, wait: SupplyWait): void {
     this.transaction(() => {
-      const turn = this.getTurn(turnId)
-      if (turn?.status !== 'inProgress' || turn.items.length || this.turnCheckpoint(turnId))
-        throw new Error('supply continuation already advanced')
-      this.verifySupply(turn, wait, true)
+      this.checkSupplyReservation(turnId, wait)
       const change = this.db
         .prepare(`UPDATE supply_recovery SET state='claimed'
           WHERE state='reserved' AND failed_id=? AND resume_id=? AND signal_id=? AND signal_at=?
@@ -1880,7 +1914,7 @@ export class SessionStore {
       const completedAt = nowSeconds()
       for (const row of activeRows) this.interruptStaleTurn(row, message, isDead, completedAt)
       if (supply) this.takeSupply(turn, supply)
-      else this.cancelSupply(turn.threadId)
+      else this.supersedeSupply(turn)
       this.upsertTurn(turn)
       onClaim?.()
       return { claimed: true as const }
@@ -2894,6 +2928,7 @@ export class SessionStore {
   addInjectedItems(threadId: string, items: readonly unknown[]): void {
     if (items.length === 0) return
     this.transaction(() => {
+      this.cancelSupply(threadId)
       const row = this.db
         .prepare('SELECT items_json FROM thread_injected_items WHERE thread_id = ?')
         .get(threadId) as { items_json: string } | undefined

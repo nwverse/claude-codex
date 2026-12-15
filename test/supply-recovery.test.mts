@@ -10,7 +10,7 @@ import { NativeClaudeRuntime } from '../src/native-runtime.mjs'
 import { CodexClaudeAppServer } from '../src/server.mjs'
 import { SessionStore } from '../src/store.mjs'
 import { SUPPLY_PROMPT, SUPPLY_WINDOW, supplyInput } from '../src/supply-recovery.mjs'
-import type { RuntimeEvent, RuntimeTurnContext } from '../src/types.mjs'
+import type { RuntimeEvent, RuntimeHandlers, RuntimeTurnContext } from '../src/types.mjs'
 import { projectSlugs } from '../src/util.mjs'
 import { type InProcessApp, scriptedRuntime, withInProcessApp } from './fixtures/in-process-app.mjs'
 
@@ -20,11 +20,19 @@ const overloaded = 'API Error: 503 upstream overloaded, temporary failure'
 const original = 'summarize the current work'
 const desktop = { clientUserMessageId: 'desktop-original' }
 const route = { model: 'sonnet', threadSource: 'user' }
+const transcript = { sessionTranscript: ({ cwd }: { cwd: string }) => ({ configDir: cwd }) }
 type Options = {
   before?: RuntimeEvent[]
   pendingSend?: (context: RuntimeTurnContext) => Promise<void>
   greenText?: string
   greenClientId?: string
+  signal?: Record<string, unknown>
+  stub?: string
+  otherSession?: boolean
+  noTranscript?: boolean
+  onResume?: (handlers: RuntimeHandlers) => Promise<void>
+  failDuplicate?: boolean
+  signalEvents?: RuntimeEvent[]
   failure?: string
   again?: boolean
   start?: Record<string, unknown>
@@ -48,34 +56,78 @@ async function scenario(
     t.mock.timers.tick(seconds * 1000)
     for (let i = 0; i < 6; i++) await yieldLoop()
   }
-  const runtime = scriptedRuntime(async (context, { onEvent }) => {
-    if (context.supplyCheckpoint) {
-      await opts.pendingSend?.(context)
-      context.supplyCheckpoint.beforeSend()
-    }
-    calls.push(context)
-    const sid = 'session-' + context.threadId
-    await onEvent({ type: 'session', claudeSessionId: sid })
-    await onEvent({ type: 'checkpoint', claudeSessionId: sid, messageUuid: 'm-' + context.turnId })
-    if (calls.length === 1 || (opts.again && context.prompt === SUPPLY_PROMPT)) {
-      for (const e of opts.before ?? []) await onEvent(e)
-      const result = opts.failure ?? unavailable
-      await onEvent({ type: 'text_delta', delta: result, failedRequest: true })
+  const runtime = scriptedRuntime(
+    async (context, handlers) => {
+      const { onEvent } = handlers
+      if (context.supplyCheckpoint) {
+        context.supplyCheckpoint.beforeLaunch()
+        await opts.pendingSend?.(context)
+        context.supplyCheckpoint.beforeSend()
+        await opts.onResume?.(handlers)
+      }
+      calls.push(context)
+      const sid =
+        context.supplyCheckpoint && opts.otherSession
+          ? 'different-session'
+          : (context.claudeSessionId ?? randomUUID())
+      await onEvent({ type: 'session', claudeSessionId: sid })
       await onEvent({
-        type: 'completed',
-        success: false,
-        result,
-        failure: {
-          status: opts.status ?? 503,
-          category: 'server_error',
-          terminalReason: 'api_error',
-        },
+        type: 'checkpoint',
+        claudeSessionId: sid,
+        messageUuid: 'm-' + context.turnId,
       })
-      return
-    }
-    await onEvent({ type: 'text_delta', delta: 'verified progress' })
-    await onEvent({ type: 'completed', success: true, result: 'verified progress' })
-  })
+      if (
+        calls.length === 1 ||
+        (opts.again && context.prompt === SUPPLY_PROMPT) ||
+        (opts.failDuplicate && context.prompt === original)
+      ) {
+        for (const e of opts.before ?? []) await onEvent(e)
+        const result = opts.failure ?? unavailable
+        const [slug] = projectSlugs(context.cwd)
+        assert.ok(slug)
+        const dir = join(context.cwd, 'projects', slug)
+        mkdirSync(dir, { recursive: true })
+        const lines = [
+          {
+            type: 'user',
+            sessionId: sid,
+            uuid: 'input',
+            turnOrigin: 'human',
+            message: { content: original },
+          },
+          {
+            type: 'assistant',
+            sessionId: sid,
+            uuid: 'm-' + context.turnId,
+            parentUuid: 'input',
+            isApiErrorMessage: true,
+            message: { content: result },
+          },
+        ]
+        appendFileSync(
+          join(dir, sid + '.jsonl'),
+          lines.map((e) => JSON.stringify(e) + '\n').join(''),
+        )
+        await onEvent({ type: 'text_delta', delta: opts.stub ?? result, failedRequest: true })
+        await onEvent({
+          type: 'completed',
+          success: false,
+          result,
+          failure: {
+            status: opts.status ?? 503,
+            category: 'server_error',
+            terminalReason: 'api_error',
+          },
+        })
+        return
+      }
+      if (!context.supplyCheckpoint)
+        for (const event of opts.signalEvents ?? []) await onEvent(event)
+      await onEvent({ type: 'text_delta', delta: 'verified progress' })
+      await onEvent({ type: 'completed', success: true, result: 'verified progress' })
+    },
+    opts.noTranscript ? {} : transcript,
+  )
   await withInProcessApp(
     runtime,
     async (app) => {
@@ -90,6 +142,7 @@ async function scenario(
             await app.turnCompleted(
               await app.startTurn(sibling, opts.greenText ?? 'another task', {
                 clientUserMessageId: opts.greenClientId ?? 'other-turn',
+                ...opts.signal,
               }),
             )
           ).status,
@@ -112,7 +165,7 @@ test('same route recovers once, same thread and native session, no original inpu
     await advance(1)
     const recovered = await app.waitFor(() => calls[2])
     assert.equal(recovered.threadId, thread)
-    assert.equal(recovered.claudeSessionId, 'session-' + thread)
+    assert.equal(recovered.claudeSessionId, app.store.turnCheckpoint(failed)?.sessionId)
     assert.equal(recovered.prompt, SUPPLY_PROMPT)
     assert.equal((await app.turnCompleted(recovered.turnId)).status, 'completed')
     assert.equal(app.store.getTurn(recovered.turnId)?.rootTurnId, failed)
@@ -255,7 +308,7 @@ test('reopen SQLite before wake, competing claim and restart after claim cannot 
       calls.push(context)
       await onEvent({ type: 'text_delta', delta: 'resumed' })
       await onEvent({ type: 'completed', success: true, result: 'resumed' })
-    })
+    }, transcript)
     const other = new CodexClaudeAppServer(new SessionStore(path), replay)
     try {
       await advance(30)
@@ -280,16 +333,54 @@ test('reopen SQLite before wake, competing claim and restart after claim cannot 
 for (const head of [
   'original',
   'advanced',
+  'system event',
+  'extra prompt',
+  'sidechain',
   'missing',
   'scheduled',
   'directory alias',
   'ambiguous',
+  'live process',
+  'command hooks',
 ]) {
   test('native SDK checkpoint: ' + head, async (t) => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: fixtureStart })
     const config = mkdtempSync(join(tmpdir(), 'supply-recovery-'))
     t.after(() => rmSync(config, { recursive: true, force: true }))
     const runtime = new NativeClaudeRuntime()
+    const prior = { closed: false, lastContext: {} }
+    const run = runtime.runTurn.bind(runtime)
+    t.mock.method(
+      runtime,
+      'runTurn',
+      async (context: RuntimeTurnContext, handlers: RuntimeHandlers) => {
+        if (!context.supplyCheckpoint) return run(context, handlers)
+        // Never execute hooks or launch a real process, even if this regresses.
+        if (head === 'command hooks') {
+          const hook = {
+            event: 'SessionStart',
+            matcher: null,
+            command: 'fixture',
+            args: [],
+            shell: 'sh' as const,
+            timeoutSec: 1,
+            async: false,
+            if: null,
+            onFailure: 'continue' as const,
+            source: 'fixture',
+          }
+          return run({ ...context, claudeHooks: [hook] }, handlers)
+        }
+        if (head !== 'live process') return run(context, handlers)
+        const sessions = Reflect.get(runtime, 'sessions') as Map<string, unknown>
+        sessions.set(context.threadId, prior)
+        try {
+          return await run(context, handlers)
+        } finally {
+          sessions.delete(context.threadId)
+        }
+      },
+    )
     const nativeId = randomUUID()
     const attempts: Array<string | undefined> = []
     let path = ''
@@ -305,6 +396,13 @@ for (const head of [
           allowedTools?: string[]
           mcpServers?: unknown
           strictMcpConfig?: boolean
+          permissionMode?: string
+          allowDangerouslySkipPermissions?: boolean
+          settings?: { disableAllHooks?: boolean }
+          env?: Record<string, string>
+          enableFileCheckpointing?: boolean
+          canUseTool?: () => Promise<{ behavior: string }>
+          onElicitation?: () => Promise<{ action: string }>
         }
         prompt: AsyncIterable<{ message: { content: unknown } }>
       }) {
@@ -314,6 +412,14 @@ for (const head of [
           assert.deepEqual(options.allowedTools, [])
           assert.deepEqual(options.mcpServers, {})
           assert.equal(options.strictMcpConfig, true)
+          assert.equal(options.permissionMode, 'dontAsk')
+          assert.ok(!options.allowDangerouslySkipPermissions)
+          assert.equal(options.settings?.disableAllHooks, true)
+          assert.equal(options.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1')
+          assert.equal(options.env?.CLAUDE_CODE_DISABLE_CRON, '1')
+          assert.ok(!options.enableFileCheckpointing)
+          assert.equal((await options.canUseTool?.())?.behavior, 'deny')
+          assert.equal((await options.onElicitation?.())?.action, 'cancel')
           assert.equal(item.value.message.content, SUPPLY_PROMPT)
         }
         attempts.push(options.resume)
@@ -340,7 +446,15 @@ for (const head of [
               sessionId: session,
               uuid: 'input',
               turnOrigin: head === 'scheduled' ? 'scheduled' : 'human',
-              message: { content: original },
+              message: {
+                content:
+                  head === 'extra prompt'
+                    ? [
+                        { type: 'text', text: 'unverified context' },
+                        { type: 'text', text: original },
+                      ]
+                    : original,
+              },
             },
             {
               type: 'assistant',
@@ -383,11 +497,25 @@ for (const head of [
         const cwd =
           head === 'ambiguous' || head === 'directory alias' ? join(config, 'alias') : app.home
         if (cwd !== app.home) symlinkSync(app.home, cwd, 'dir')
-        const thread = await app.startThread({ ...route, cwd })
+        const thread = await app.startThread({
+          ...route,
+          cwd,
+          approvalPolicy: 'never',
+          sandbox: 'danger-full-access',
+        })
         const id = await app.startTurn(thread, original, desktop)
         const first = await app.turnCompleted(id)
         assert.equal(first.status, 'failed')
         assert.equal(app.store.supplyWaits().length, 1)
+        if (head === 'system event' || head === 'sidechain')
+          appendFileSync(
+            path,
+            JSON.stringify(
+              head === 'system event'
+                ? { type: 'system', subtype: 'local_command', sessionId: nativeId }
+                : { type: 'assistant', isSidechain: true, sessionId: nativeId },
+            ) + '\n',
+          )
         if (head === 'advanced')
           appendFileSync(
             path,
@@ -401,12 +529,16 @@ for (const head of [
           )
         t.mock.timers.tick(3000)
         const other = await app.startThread({ ...route, cwd: app.home })
-        const second = await app.startTurn(other, 'fixture')
+        const second = await app.startTurn(other, 'fixture', { clientUserMessageId: 'independent' })
         assert.equal((await app.turnCompleted(second)).status, 'completed')
         t.mock.timers.tick(30000)
         await app.waitFor(() => (!app.store.supplyWaits().length ? true : undefined))
         const eligible = head === 'original' || head === 'directory alias'
-        if (eligible) {
+        if (head === 'live process' || head === 'command hooks') {
+          const child = await app.waitFor(() => app.store.listTurns(thread)[1])
+          assert.equal((await app.turnCompleted(child.id)).status, 'failed')
+          assert.equal(prior.closed, false)
+        } else if (eligible) {
           const child = await app.waitFor(() => app.store.listTurns(thread)[1])
           const end = await app.turnCompleted(child.id)
           assert.equal(child.rootTurnId, id)
@@ -437,7 +569,7 @@ test('only the restarted server owns a pending wake', async (t) => {
         calls.push(context)
         await onEvent({ type: 'text_delta', delta: 'progress following a reboot' })
         await onEvent({ type: 'completed', success: true, result: 'progress following a reboot' })
-      }),
+      }, transcript),
     )
     try {
       await advance(32)
@@ -509,7 +641,7 @@ for (const [reason, options] of [
   test(reason + ' is not an independent recovery signal', async (t) => {
     await scenario(t, options, async (app, _thread, _failed, calls, green, advance) => {
       await green()
-      assert.equal(app.store.supplyWaits()[0]?.signal_id, null)
+      assert.ok(!app.store.supplyWaits()[0]?.signal_id)
       await advance(SUPPLY_WINDOW)
       assert.equal(calls.length, 2)
     })
@@ -521,6 +653,9 @@ for (const message of [
   'API Error: 503 invalid request, no eligible upstream account',
   'API Error: 503 expired access',
   'API Error: 503 upstream overloaded?',
+  'API Error: 503 upstream overloaded: invalid credentials',
+  'API Error: 503 no eligible upstream account; request rejected',
+  'API Error: 503 upstream overloaded\nAPI Error: 400 invalid request',
 ]) {
   test('reject ambiguous service error: ' + message, async (t) => {
     await scenario(t, { failure: message }, async (app) => {
@@ -535,6 +670,9 @@ for (const action of [
   'take over',
   'new outage',
   'late tool',
+  'sibling retry',
+  'signal gained a tool',
+  'injected input',
   'changed input',
   'new client ID',
   'reclassified failure',
@@ -584,6 +722,22 @@ for (const action of [
           }
         }
         if (action === 'new outage') app.store.signalSupply(wait.route, null)
+        if (action === 'injected input')
+          app.store.addInjectedItems(thread, [
+            { type: 'message', role: 'user', content: 'take over' },
+          ])
+        if (action === 'sibling retry') {
+          const sibling = await app.startThread({ ...route, cwd: app.home })
+          manual = await app.startTurn(sibling, original, { clientUserMessageId: 'manual' })
+        }
+        if (action === 'signal gained a tool')
+          app.store.appendItem(wait.signal_id, {
+            type: 'functionCallOutput',
+            id: 'late',
+            namespace: null,
+            name: 'update',
+            output: 'unknown',
+          })
         if (action === 'late tool')
           app.store.appendItem(failed, {
             type: 'functionCallOutput',
@@ -624,6 +778,7 @@ for (const action of [
           assert.ok(signal)
           app.store.deleteRecentTurns(signal.threadId, 1)
         }
+        assert.throws(() => reserved.supplyCheckpoint?.beforeLaunch())
         releaseSend()
         await advance(1)
         assert.notEqual((await app.turnCompleted(reserved.turnId)).status, 'completed')
@@ -669,6 +824,160 @@ test('a consumed send permit cannot be used twice even before completion', async
       assert.equal((await app.turnCompleted(child.id)).status, 'failed')
       assert.equal(refused, true)
       assert.equal(calls.length, 2)
+    },
+  )
+})
+
+for (const [name, options] of [
+  ['scheduled', { signal: { turnOrigin: 'scheduled' } }],
+  ['plan', { signal: { planMode: true } }],
+  ['no desktop ID', { greenClientId: '' }],
+  [
+    'hidden context',
+    {
+      signal: { additionalContext: { page: { value: 'synthetic context', kind: 'application' } } },
+    },
+  ],
+  ['command', { greenText: '/help' }],
+  [
+    'partial tool',
+    { signalEvents: [{ type: 'tool_use', toolUseId: 'x', toolName: 'Write', input: {} }] },
+  ],
+] as [string, Options][]) {
+  test('not an independent interactive reply: ' + name, async (t) => {
+    await scenario(t, options, async (app, _thread, _failed, calls, green, advance) => {
+      await green()
+      assert.ok(!app.store.supplyWaits()[0]?.signal_id)
+      await advance(32)
+      assert.equal(calls.length, 2)
+    })
+  })
+}
+
+for (const [name, options] of [
+  ['conflicting error stub', { stub: 'API Error: 401 invalid credentials' }],
+  ['moved session', { before: [{ type: 'session', claudeSessionId: 'another-session' }] }],
+  [
+    'additional prompt',
+    { start: { additionalContext: { page: { value: 'synthetic context', kind: 'application' } } } },
+  ],
+  [
+    'unknown runtime warning',
+    { before: [{ type: 'notice', level: 'warning', message: 'unknown outcome' }] },
+  ],
+] as [string, Options][]) {
+  test('ambiguous original: ' + name, async (t) => {
+    await scenario(t, options, async (app) => assert.equal(app.store.supplyWaits().length, 0))
+  })
+}
+
+for (const action of ['same ID', 'same input', 'retry then signal', 'both failed']) {
+  test('a sibling retry supersedes the pending send: ' + action, async (t) => {
+    await scenario(
+      t,
+      { failDuplicate: action === 'both failed' },
+      async (app, _thread, _failed, calls, green, advance) => {
+        if (action === 'same ID' || action === 'same input') await green()
+        const sibling = await app.startThread({ ...route, cwd: app.home })
+        const manual = await app.startTurn(
+          sibling,
+          action === 'same ID' ? 'changed task' : original,
+          action === 'same ID' ? desktop : { clientUserMessageId: 'different' },
+        )
+        assert.equal(
+          (await app.turnCompleted(manual)).status,
+          action === 'both failed' ? 'failed' : 'completed',
+        )
+        if (action === 'retry then signal' || action === 'both failed') await green()
+        await advance(35)
+        await advance(SUPPLY_WINDOW)
+        assert.equal(calls.filter((c) => c.supplyCheckpoint).length, 0)
+      },
+    )
+  })
+}
+
+test('a recovery never invokes the configured completion program', async (t) => {
+  await scenario(t, {}, async (app, thread, _failed, calls, green, advance) => {
+    const notify = t.mock.method(
+      app.server as unknown as { notifyTurnComplete(): void },
+      'notifyTurnComplete',
+      () => {},
+    )
+    await green()
+    assert.equal(notify.mock.callCount(), 1)
+    await advance(32)
+    const child = await app.waitFor(() => calls[2])
+    assert.equal(child.threadId, thread)
+    assert.equal((await app.turnCompleted(child.turnId)).status, 'completed')
+    assert.equal(notify.mock.callCount(), 1)
+  })
+})
+
+test('a mismatched native session cannot replace the original session or checkpoint', async (t) => {
+  await scenario(t, { otherSession: true }, async (app, thread, _failed, calls, green, advance) => {
+    await green()
+    await advance(32)
+    const child = await app.waitFor(() => calls[2])
+    assert.equal((await app.turnCompleted(child.turnId)).status, 'failed')
+    assert.equal(app.store.getThread(thread)?.claudeSessionId, child.claudeSessionId)
+    assert.ok(!app.store.turnCheckpoint(child.turnId))
+  })
+})
+
+test('a runtime without transcript verification never receives a continuation', async (t) => {
+  await scenario(t, { noTranscript: true }, async (app, thread, failed, calls, green, advance) => {
+    await green()
+    await advance(32)
+    assert.equal(calls.length, 2)
+    assert.equal(app.store.lastTurn(thread)?.id, failed)
+    assert.equal(app.store.supplyWaits().length, 0)
+  })
+})
+
+test('identical words in a different directory do not suppress an independent task', async (t) => {
+  await scenario(t, {}, async (app, _thread, _failed, calls, green, advance) => {
+    const cwd = join(app.home, 'other')
+    mkdirSync(cwd)
+    const other = await app.startThread({ ...route, cwd })
+    await app.turnCompleted(
+      await app.startTurn(other, original, { clientUserMessageId: 'unrelated' }),
+    )
+    await green()
+    await advance(32)
+    await app.waitFor(() => calls.find((c) => c.supplyCheckpoint))
+    assert.equal(calls.filter((c) => c.supplyCheckpoint).length, 1)
+  })
+})
+
+test('an automatic turn declines tool and permission callbacks without asking the client', async (t) => {
+  let checked = false
+  await scenario(
+    t,
+    {
+      onResume: async (handlers) => {
+        const decision = await handlers.onPermissionRequest({
+          type: 'permission_request',
+          requestId: 'request',
+          toolUseId: 'call',
+          toolName: 'Write',
+          input: {},
+        })
+        assert.equal(decision.decision, 'decline')
+        const result = await handlers.onDynamicToolCall?.(
+          { callId: 'call', namespace: null, tool: 'send', arguments: {} },
+          new AbortController().signal,
+        )
+        assert.equal(result?.success, false)
+        checked = true
+      },
+    },
+    async (app, thread, _failed, _calls, green, advance) => {
+      await green()
+      await advance(32)
+      const child = await app.waitFor(() => app.store.listTurns(thread)[1])
+      assert.equal((await app.turnCompleted(child.id)).status, 'completed')
+      assert.ok(checked)
     },
   )
 })

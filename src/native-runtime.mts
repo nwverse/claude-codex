@@ -476,19 +476,22 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
   async runTurn(context: RuntimeTurnContext, handlers: RuntimeHandlers): Promise<void> {
     const sdk = await this.loadSdk()
     if (context.supplyCheckpoint) {
+      context.supplyCheckpoint.beforeLaunch()
       this.verifySupplyHead(context)
       const prior = this.sessions.get(context.threadId)
-      if (prior && !prior.closed) {
-        if (this.hasLiveWork(prior) || this.holdsCronJobs(prior) || prior.autonomousRequested)
-          throw new Error('native session has pending work')
-        this.closeSession(prior)
-      }
+      // Even closing a live process can run inherited SessionEnd commands.
+      if (context.claudeHooks?.length || prior?.lastContext.claudeHooks?.length)
+        throw new Error('automatic recovery cannot run command hooks')
+      if (prior && !prior.closed) throw new Error('original native session is still open')
       // A one-turn text continuation cannot inherit a tool-enabled live
       // process, or make the next manual turn inherit restricted tools.
       return this.openSession(
         sdk,
         {
           ...context,
+          autoReview: false,
+          autoMemory: false,
+          enableFileCheckpointing: false,
           mcpServers: null,
           agents: null,
           dynamicTools: [],
@@ -546,7 +549,7 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       await this.serialize(live, () => {})
       pending = this.activeTurn(threadId)
     }
-    if (!pending) return false
+    if (!pending || pending.context.supplyCheckpoint) return false
     const session = pending.session
     if (session.firstPrompt) {
       await session.firstPrompt
@@ -585,7 +588,13 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
     settings: RuntimeTurnSettings,
   ): Promise<boolean> {
     const pending = this.turns.get(turnId)
-    if (!pending || pending.resolved || pending.context.threadId !== threadId) return false
+    if (
+      !pending ||
+      pending.resolved ||
+      pending.context.threadId !== threadId ||
+      pending.context.supplyCheckpoint
+    )
+      return false
     const session = pending.session
     if (session.closed) return false
     if (!session.query) {
@@ -1149,7 +1158,9 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
     // only so the SDK can forward calls marked requiresUserInteraction.
     // Restricted policies retain the normal callback path. Auto review
     // switches to 'auto' after launch, once the model is known to support it.
-    const mode = derivePermissionMode(context.approvalPolicy, context.sandboxMode, context.planMode)
+    const mode = context.supplyCheckpoint
+      ? 'dontAsk'
+      : derivePermissionMode(context.approvalPolicy, context.sandboxMode, context.planMode)
     opts.permissionMode = mode
     if (mode === 'bypassPermissions') opts.allowDangerouslySkipPermissions = true
 
@@ -1194,11 +1205,16 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
       opts.pathToClaudeCodeExecutable = process.env.CLAUDE_CODEX_CLI
 
     if (context.supplyCheckpoint) {
+      // Apply only to this process. Keep the profile and provider settings
+      // intact. A CLI unable to enforce the flags must fail without a fallback.
+      opts.settings = { disableAllHooks: true }
+      opts.env = { ...(opts.env as NodeJS.ProcessEnv), CLAUDE_CODE_DISABLE_CRON: '1' }
       opts.tools = []
       opts.allowedTools = []
       opts.mcpServers = {}
       opts.strictMcpConfig = true
       opts.canUseTool = async () => ({ behavior: 'deny', message: 'Text-only recovery' })
+      opts.onElicitation = async () => ({ action: 'cancel' })
     }
     void sdk // keep parameter referenced for future SDK-version-gated options
     return opts
@@ -1642,7 +1658,8 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
           // rejected native start for a successful permission handshake.
           const launchFailure = launch ? await launch : null
           if (launchFailure) throw launchFailure
-          if (opened.query) await this.applyPermissionMode(opened, context, handlers)
+          if (opened.query && !context.supplyCheckpoint)
+            await this.applyPermissionMode(opened, context, handlers)
           // Never send the user's prompt until the permission control has been
           // confirmed. In particular, a rejected/timeout control must not let
           // the prompt run under an unknown mode.
@@ -1676,6 +1693,10 @@ export class NativeClaudeRuntime implements ClaudeRuntime {
 
   private startCli(sdk: ClaudeSdk, session: LiveSession): void {
     const context = session.lastContext
+    if (context.supplyCheckpoint) {
+      context.supplyCheckpoint.beforeLaunch()
+      this.verifySupplyHead(context)
+    }
     const options = this.buildOptions(sdk, context, session.abort, () => session)
     // The thread's Claude session is certainly gone (sdkResumeSessionId), so
     // a new session starts; its id replaces the old one once it has started.

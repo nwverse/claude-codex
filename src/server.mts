@@ -253,7 +253,9 @@ import {
   type SupplyInput,
   SupplyRecovery,
   type SupplyWait,
+  safeReplyEvent,
   safeSupplyEvent,
+  supplyError,
   supplyInput,
   supplyRoute,
 } from './supply-recovery.mjs'
@@ -1007,16 +1009,14 @@ export class CodexClaudeAppServer {
         throw new Error('thread is busy')
       const thread = this.store.getThread(threadId)
       if (!thread) throw new Error('original thread is gone')
-      if (this.runtime.sessionTranscript) {
-        const native = this.claudeSessionOf(thread)
-        if (
-          !native?.configDir ||
-          native.id !== row.session_id ||
-          native.cwd !== realpathSync(thread.cwd)
-        )
-          throw new Error('original transcript unavailable')
-        checkSupplyHead(native.configDir, thread.cwd, native.id, this.originalSupplyInput(row))
-      }
+      const native = this.claudeSessionOf(thread)
+      if (
+        !native?.configDir ||
+        native.id !== row.session_id ||
+        native.cwd !== realpathSync(thread.cwd)
+      )
+        throw new Error('original transcript unavailable')
+      checkSupplyHead(native.configDir, thread.cwd, native.id, this.originalSupplyInput(row))
       await this.turnStart(this.peerForThread(threadId), {
         threadId,
         input: [],
@@ -6226,7 +6226,9 @@ export class CodexClaudeAppServer {
         context.resumeSessionAt)
     )
       throw new Error('original supply context changed')
+    const input = supplyInput(turn, context.prompt)
     let clean =
+      !!input &&
       !thread.ephemeral &&
       !thread.forkedFromId &&
       !thread.archived &&
@@ -6241,39 +6243,60 @@ export class CodexClaudeAppServer {
       !params.parentTurnId &&
       !params.toolOutput &&
       !params.outputSchema &&
-      !params.planMode &&
+      !context.planMode &&
+      !context.promptContext?.length &&
       !params.developerInstructions &&
       !params.baseInstructions &&
       (params.turnOrigin == null || params.turnOrigin === 'human') &&
       (params.origin == null || params.origin === 'human') &&
       !context.forkSession &&
       !context.resumeSessionAt
-    const input = supplyInput(turn)
-    if (recovery)
+    let replyOnly = clean
+    if (recovery) {
+      const requireOwner = () => {
+        if (
+          !turnIsActive() ||
+          this.pendingAutonomousTurns.has(thread.id) ||
+          this.startingTurnByThread.has(thread.id) ||
+          this.isBeingDeleted(thread.id) ||
+          this.isBeingArchived(thread.id)
+        )
+          throw new Error('supply turn displaced')
+      }
       context.supplyCheckpoint = {
         ...this.originalSupplyInput(recovery),
+        beforeLaunch: () => {
+          requireOwner()
+          this.store.checkSupplyReservation(turn.id, recovery)
+        },
         beforeSend: () => {
-          if (
-            !turnIsActive() ||
-            this.pendingAutonomousTurns.has(thread.id) ||
-            this.startingTurnByThread.has(thread.id) ||
-            this.isBeingDeleted(thread.id) ||
-            this.isBeingArchived(thread.id)
-          )
-            throw new Error('supply turn displaced')
+          requireOwner()
           this.store.confirmSupply(turn.id, recovery)
         },
       }
-    let errorStub = false
+    }
+    let nativeSession = context.claudeSessionId
+    let errorStub: string | null = null
     let successfulReply = false
     const runtimeTurn = this.runtime.runTurn(
       context,
       // What Claude streams, and the approvals and answers it waits on.
       {
         onEvent: async (event) => {
+          if ('claudeSessionId' in event && event.claudeSessionId != null) {
+            nativeSession ??= event.claudeSessionId
+            if (nativeSession !== event.claudeSessionId) {
+              if (recovery) throw new Error('unexpected native session during supply recovery')
+              route = null
+            }
+          }
           if (event.type === 'model_rerouted') route = null
           if (!safeSupplyEvent(event)) clean = false
-          if (event.type === 'text_delta' && event.failedRequest) errorStub = true
+          if (!safeReplyEvent(event)) replyOnly = false
+          if (event.type === 'text_delta' && event.failedRequest) {
+            if (errorStub != null || !supplyError(event.delta)) clean = false
+            errorStub = event.delta
+          }
           // Interrupts, watchdog expiry, and a peer reconnect can leave a few
           // SDK messages queued after the server has terminalized the turn.
           // They are stale and must never resurrect a child or an inProgress
@@ -7323,10 +7346,10 @@ export class CodexClaudeAppServer {
             if (!event.success) {
               pendingFailedRequestNotice = null
               const failure = turnFailure(event.result ?? 'Claude turn failed', event.failure)
-              if (route && exhaustedSupply(event)) {
+              if (route && event.failure?.status === 503) {
                 try {
                   this.store.signalSupply(route, null)
-                  if (clean && errorStub && input)
+                  if (clean && input && errorStub === event.result && exhaustedSupply(event))
                     this.supplyFailures.set(failure, { route, ...input })
                 } catch {
                   debugLog('supply.signal_unavailable', { turnId: turn.id })
@@ -7334,7 +7357,7 @@ export class CodexClaudeAppServer {
               }
               throw failure
             }
-            successfulReply = true
+            successfulReply = !event.failure && !/^api error:/i.test(event.result?.trim() ?? '')
             flushPendingFailedRequestNotice()
           }
           if (event.type === 'error') {
@@ -7342,8 +7365,8 @@ export class CodexClaudeAppServer {
           }
         },
         onPermissionRequest: async (event, signal) => {
-          clean = false
-          if (!turnIsActive()) return endedTurnDecision(event.toolName)
+          clean = replyOnly = false
+          if (recovery || !turnIsActive()) return endedTurnDecision(event.toolName)
           completeMessage()
           // The request can overtake the finished call; the approval must
           // show the whole change, not the part that streamed.
@@ -7413,8 +7436,8 @@ export class CodexClaudeAppServer {
           return decision
         },
         onUserInputRequest: async (event, signal) => {
-          clean = false
-          if (!turnIsActive()) return { answers: {} }
+          clean = replyOnly = false
+          if (recovery || !turnIsActive()) return { answers: {} }
           completeMessage()
           // Render AskUserQuestion as Codex's native dynamicToolCall item +
           // item/tool/requestUserInput reverse RPC. The App pops its
@@ -7469,8 +7492,8 @@ export class CodexClaudeAppServer {
           return answers
         },
         onElicitationRequest: async (request, signal) => {
-          clean = false
-          if (!turnIsActive()) return { action: 'cancel' }
+          clean = replyOnly = false
+          if (recovery || !turnIsActive()) return { action: 'cancel' }
           completeMessage()
           return watchdog.whilePaused(
             this.requestElicitation(peer, thread.id, turn.id, request, signal),
@@ -7479,8 +7502,8 @@ export class CodexClaudeAppServer {
         // Claude called one of the client's dynamic tools: a dynamicToolCall
         // item around the item/tool/call request, as Codex records it.
         onDynamicToolCall: async (request, signal) => {
-          clean = false
-          if (!turnIsActive()) return dynamicToolFailure(DYNAMIC_TOOL_CANCELLED)
+          clean = replyOnly = false
+          if (recovery || !turnIsActive()) return dynamicToolFailure(DYNAMIC_TOOL_CANCELLED)
           completeMessage()
           const item: ThreadItem = {
             type: 'dynamicToolCall',
@@ -7674,24 +7697,7 @@ export class CodexClaudeAppServer {
     completeMessage('final_answer')
     this.exitReviewMode(peer, thread.id, turn.id)
     const completed: TurnRecord = this.store.completeTurn(turn.id, 'completed') ?? turn
-    if (
-      route &&
-      successfulReply &&
-      !recovery &&
-      !params._continuation &&
-      !params._hiddenPrompt &&
-      !thread.ephemeral &&
-      !thread.forkedFromId &&
-      thread.threadSource !== 'subagent' &&
-      completed.status === 'completed' &&
-      completed.items.some(
-        (i) =>
-          i.type === 'agentMessage' &&
-          i.phase === 'final_answer' &&
-          i.text.trim() &&
-          !/^api error:/i.test(i.text.trim()),
-      )
-    ) {
+    if (route && successfulReply && replyOnly && !recovery) {
       try {
         for (const row of this.store.signalSupply(route, completed)) this.supply.arm(row)
       } catch {
@@ -7715,7 +7721,12 @@ export class CodexClaudeAppServer {
     this.clearActiveTurn(thread.id, turn.id)
     this.setThreadStatus(peer, thread.id, { type: 'idle' })
     // Codex runs the config's notify program for its own threads' turns.
-    if (params.outputSchema == null && thread.runtimeBackend !== 'codex' && !thread.ephemeral)
+    if (
+      !recovery &&
+      params.outputSchema == null &&
+      thread.runtimeBackend !== 'codex' &&
+      !thread.ephemeral
+    )
       this.notifyTurnComplete(peer, thread, completed, turnCwd)
     // A plan-mode plan is a `plan` item (see deliverPlan); turn/plan/updated
     // is reserved for the update_plan/TodoWrite checklist tool (see the
