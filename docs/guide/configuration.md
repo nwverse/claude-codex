@@ -587,6 +587,29 @@ The same settings exist as flags: `--ws-auth capability-token|none`,
 - `ws://[::1]:8788` listens on the IPv6 loopback address, and port `0` picks a
   free port; the `listening on ws://…` line shows the port actually bound.
 
+## State database journal mode
+
+If a backup or a history reader keeps `state.sqlite` open in a read transaction
+longer than the busy timeout, the adapter can fail a turn with `database is
+locked`. On a **local filesystem**, set `CLAUDE_CODEX_STATE_DB_JOURNAL_MODE=wal`
+to let the adapter commit while readers keep their snapshots. SQLite still
+allows only one writer at a time. Keep read transactions short: a long-lived
+snapshot can keep the WAL file growing.
+
+- Use WAL only when all processes accessing the database run on the same host,
+  not on a network share. The adapter needs to create `state.sqlite-wal` and
+  `state.sqlite-shm` alongside the database. Use SQLite's backup API or the
+  `sqlite3` shell's `.backup` command; copying just `state.sqlite` can lose
+  recent commits. Do not remove the sidecar files by hand. Read-only tools
+  must support WAL and be able to read the sidecars or create them if absent.
+- To change modes, stop all adapters and close other connections to that home,
+  set the same value for every adapter, then start one before starting the rest.
+  Startup fails if SQLite cannot apply the requested mode.
+- SQLite remembers WAL across restarts. Leaving the variable unset preserves
+  the file's mode; a new database uses SQLite's default rollback journal. To
+  switch back, use `CLAUDE_CODEX_STATE_DB_JOURNAL_MODE=delete` on a clean
+  restart. This selects SQLite's DELETE journal mode, not deletion of the database.
+
 ## Claude Code variables
 
 The Claude Code process of a Claude thread inherits the adapter's environment,
@@ -685,6 +708,7 @@ the profile's `env` or env file.
 | `CLAUDE_CODEX_WEBSEARCH` | `0` turns web search off for Claude threads while the App's Settings > Configuration saved no Web search mode: Claude's turns run without Claude Code's WebSearch tool, `config/read` reports `web_search = "disabled"` and `modelProvider/capabilities/read` reports no web search. A mode saved there wins, so `cached`, `indexed` or `live` gives Claude the tool back. Otherwise Claude has the tool and both report live search, the way it works. Claude Code's permission rules can also deny it. The `agent-http` and `agentapi` backends run Claude outside the adapter, so Claude keeps the tool there either way (see [Backends](/guide/backends)). |
 | `CLAUDE_CODEX_REAP_ORPHANED_CLI` | `0` stops the adapter from ending Claude CLI processes a previous adapter left running (on by default; never on Windows). |
 | `CLAUDE_CODEX_MOCK` | Run the protocol without Claude credentials. |
+| `CLAUDE_CODEX_STATE_DB_JOURNAL_MODE` | Set `wal` for concurrent readers on local storage or `delete` to return to rollback journaling. Unset preserves the current mode. See [State database journal mode](#state-database-journal-mode) for backup and restart requirements. |
 | `CLAUDE_CODEX_STATE_DB_TIMEOUT_MS` | How long a state-database write waits for another connection's lock before it fails (default `5000`). |
 | `CLAUDE_CODEX_DEBUG_LOG` | Debug log path (default `debug.jsonl` in the adapter home); `0` or `false` turns it off. Keep another path in a folder only you can write to, not `/tmp`. See [Debug log](#debug-log). |
 | `CLAUDE_CODEX_DEBUG_LOG_MAX_BYTES` / `_KEEP` | Size at which the debug log and the run registry rotate (default 50 MiB; `0` never rotates) and how many rotated files of each stay (default `3`). |
