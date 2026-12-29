@@ -1,3 +1,4 @@
+import './support/hermetic-env.mjs'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -70,6 +71,73 @@ test('a store for a database elsewhere leaves the adapter home alone', async () 
     if (previous === undefined) delete process.env.CLAUDE_CODEX_HOME
     else process.env.CLAUDE_CODEX_HOME = previous
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+// Query a fresh connection: an existing one can still report its previous mode.
+function journalMode(path: string): string {
+  const db = new DatabaseSync(path)
+  try {
+    return db.prepare('PRAGMA journal_mode').all()[0].journal_mode
+  } finally {
+    db.close()
+  }
+}
+
+test('journal mode is opt-in, persists across opens and can be switched back', async () => {
+  const { home, path } = await cleanStore()
+  try {
+    assert.equal(journalMode(path), 'delete')
+    process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE = ' WAL '
+    new SessionStore(path).close()
+    assert.equal(journalMode(path), 'wal')
+    delete process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE
+    new SessionStore(path).close()
+    assert.equal(journalMode(path), 'wal')
+    process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE = 'delete'
+    new SessionStore(path).close()
+    assert.equal(journalMode(path), 'delete')
+    assert.equal(readThread(path, 'clean').base_instructions, 'keep')
+  } finally {
+    delete process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a reader blocking the switch to WAL fails startup without changing the store', async () => {
+  const { home, path } = await cleanStore()
+  const reader = new DatabaseSync(path)
+  try {
+    process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE = 'wal'
+    process.env.CLAUDE_CODEX_STATE_DB_TIMEOUT_MS = '0'
+    reader.exec('BEGIN; SELECT count(*) FROM threads')
+    assert.throws(
+      () => new SessionStore(path),
+      /CLAUDE_CODEX_STATE_DB_JOURNAL_MODE=wal: database is locked/,
+    )
+    reader.exec('COMMIT')
+    assert.equal(journalMode(path), 'delete')
+    new SessionStore(path).close()
+    assert.equal(journalMode(path), 'wal')
+    assert.equal(readThread(path, 'clean').base_instructions, 'keep')
+  } finally {
+    delete process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE
+    delete process.env.CLAUDE_CODEX_STATE_DB_TIMEOUT_MS
+    reader.close()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('journal mode rejects unsafe settings and a mode SQLite cannot apply', () => {
+  try {
+    for (const value of ['off', 'wal; PRAGMA synchronous=OFF']) {
+      process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE = value
+      assert.throws(() => new SessionStore(':memory:'), /CLAUDE_CODEX_STATE_DB_JOURNAL_MODE/)
+    }
+    process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE = 'wal'
+    assert.throws(() => new SessionStore(':memory:'), /wal.*memory/i)
+  } finally {
+    delete process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE
   }
 })
 

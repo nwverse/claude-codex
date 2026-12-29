@@ -550,6 +550,43 @@ test('a turn waits out a reader briefly holding the state database', {
   }
 })
 
+test('WAL lets a turn commit while a reader keeps its original snapshot', {
+  timeout: 20_000,
+}, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-codex-test-'))
+  const proc = spawnMockAdapter(home, {
+    CLAUDE_CODEX_HOME: join(home, 'adapter'),
+    CLAUDE_CODEX_STATE_DB_JOURNAL_MODE: 'wal',
+    CLAUDE_CODEX_STATE_DB_TIMEOUT_MS: '0',
+  })
+  t.signal.addEventListener('abort', () => proc.kill('SIGKILL'))
+  try {
+    const reader = new JsonLineReader(proc)
+    const threadId = await startLockTestThread(proc, reader, home)
+    const db = new DatabaseSync(join(home, 'adapter', 'state.sqlite'), { readOnly: true })
+    try {
+      const turns = db.prepare('SELECT status, items_json FROM turns WHERE thread_id = ?')
+      db.exec('BEGIN')
+      assert.deepEqual(turns.all(threadId), [])
+      const turnId = await startLockTestTurn(proc, reader, threadId, 2, 'concurrent snapshot')
+      const seen = await nextTurnCompleted(reader, turnId)
+      assert.equal(seen.completed.status, 'completed')
+      assert.equal(seen.methods.includes('error'), false)
+      assert.deepEqual(turns.all(threadId), [])
+      db.exec('COMMIT')
+      const stored = turns.all(threadId)
+      assert.equal(stored.length, 1)
+      assert.equal(stored[0]?.status, 'completed')
+      assert.match(String(stored[0]?.items_json), /mock response for: concurrent snapshot/)
+    } finally {
+      db.close()
+    }
+  } finally {
+    await stopProcess(proc)
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 })
+  }
+})
+
 test('a turn the state database refuses still ends and frees the thread', {
   timeout: 30_000,
 }, async (t) => {
@@ -1698,8 +1735,8 @@ class ChildProcessDuplex extends Duplex {
 }
 
 // Opens a read transaction on the adapter's state database, the way a backup
-// or a sqlite3 shell would. Until the returned release runs, the adapter
-// cannot commit a write.
+// or a sqlite3 shell would. In rollback-journal mode the adapter cannot
+// commit a write until the returned release runs.
 function holdStateDatabase(path: string): () => void {
   const db = new DatabaseSync(path, { readOnly: true, timeout: 2_000 })
   db.exec('BEGIN')

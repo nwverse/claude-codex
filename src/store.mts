@@ -46,8 +46,8 @@ type DatabaseSync = any
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
 // How long streamed item updates (see streamItem) stay in memory before they
-// are written. The file is in rollback-journal mode with synchronous=FULL, so
-// every commit is an fsync; a turn streams thousands of deltas.
+// are written. With synchronous=FULL each commit needs an fsync and a turn
+// streams thousands of deltas.
 const STREAM_FLUSH_MS = 50
 // When a timed write fails (the file is busy), how long until it is tried again.
 const STREAM_RETRY_MS = 250
@@ -63,7 +63,26 @@ function openDatabase(path: string): DatabaseSync {
   const sqlite = require('node:sqlite') as {
     DatabaseSync: new (filename: string, options?: { timeout?: number }) => DatabaseSync
   }
+  const mode = process.env.CLAUDE_CODEX_STATE_DB_JOURNAL_MODE?.trim().toLowerCase()
+  if (mode && mode !== 'wal' && mode !== 'delete') {
+    throw new Error('CLAUDE_CODEX_STATE_DB_JOURNAL_MODE must be wal or delete')
+  }
   const db = new sqlite.DatabaseSync(path, { timeout: busyTimeoutMs() })
+  // WAL persists in the file. An unconfigured adapter must not switch it back.
+  // Set it before schema transactions, and check for SQLite declining the change.
+  if (mode) {
+    try {
+      const sql = mode === 'wal' ? 'PRAGMA journal_mode=WAL' : 'PRAGMA journal_mode=DELETE'
+      const actual = db.prepare(sql).get().journal_mode
+      if (actual !== mode) throw new Error(`SQLite kept journal mode ${actual}`)
+    } catch (error) {
+      db.close()
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new Error(`Cannot set CLAUDE_CODEX_STATE_DB_JOURNAL_MODE=${mode}: ${reason}`, {
+        cause: error,
+      })
+    }
+  }
   // Reuse the literal Unicode matcher used for snippets and in-chat search.
   // Queries have at most two needles: the displayed text and its JSON form.
   const needles = new Map<string, RegExp | null>()

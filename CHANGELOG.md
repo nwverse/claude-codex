@@ -1170,6 +1170,11 @@ versioning or publishing metadata.
 
 ### Trustworthy history and settings
 
+- `CLAUDE_CODEX_STATE_DB_JOURNAL_MODE=wal` lets turns commit while another
+  process reads history on the same host. Unset, the adapter leaves the
+  database's journal mode alone. WAL persists across restarts; see
+  [journal mode and backups](docs/guide/configuration.md#state-database-journal-mode)
+  before enabling it.
 - The App's helper requests leave no Claude Code transcripts. A title, a
   description fork and the other turns of an ephemeral thread, and the summary
   a compaction falls back to, run with the Agent SDK's `persistSession: false`.
